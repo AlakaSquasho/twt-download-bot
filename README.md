@@ -7,7 +7,7 @@
 - 一条消息可包含多个链接（最多 5 条），逐条处理
 - 图片取原图（`name=orig`），视频 / GIF 取直链
 - 照片优先由 Telegram 按原 URL 拉取（约 5 MB 以内），避免服务器下载和上传；失败自动回退
-- 多张媒体合并为媒体组发送；超过 Telegram 限制的媒体直接提示并跳过
+- 多张媒体合并为媒体组发送；超过 Telegram 限制的媒体直接提示并跳过（可选接入本地 Bot API 突破 50 MB）
 - 白名单授权；心跳健康检查、offset 持久化、网络错误自动重试
 - 下载到临时目录，发送后立即删除，不在服务器保留媒体文件
 - 来源可扩展：新增站点只需实现 `Source` 接口并注册一行
@@ -75,14 +75,18 @@ GHCR 镜像包默认私有；若未在仓库 Packages 页面将其改为 Public�
 | `ALLOWED_USER_IDS` | 是 | — | 授权用户 ID，英文逗号分隔 |
 | `STATE_DIR` | 否 | `/state` | offset、心跳、临时文件目录 |
 | `TMP_DIR` | 否 | `$STATE_DIR/tmp` | 下载临时目录 |
-| `MAX_UPLOAD_MB` | 否 | `50` | 单个媒体上限（MB），范围 1–50 |
+| `MAX_UPLOAD_MB` | 否 | `50` | 单个媒体上限（MB），范围 1–2000；超过 50 需本地 Bot API |
+| `TELEGRAM_API_BASE` | 否 | `https://api.telegram.org` | Bot API 基址；本地模式填 `http://telegram-bot-api:8081` |
+| `UPLOAD_TIMEOUT_MINUTES` | 否 | `10` | 媒体上传超时（分钟），范围 1–1440 |
+| `DOWNLOAD_TIMEOUT_SECONDS` | 否 | `120` | 单次下载尝试超时（秒），范围 30–86400 |
+| `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` | 否 | — | 仅本地 Bot API 服务使用，从 my.telegram.org 获取 |
 | `FXTWITTER_BASE` | 否 | `https://api.fxtwitter.com` | FxTwitter API 基址 |
 | `TRANSLATE_LANG` | 否 | `zh-Hans` | Grok 译文的目标语言，留空关闭翻译 |
 | `POLL_TIMEOUT_SECONDS` | 否 | `60` | 长轮询超时，范围 5–120 |
 | `LOG_LEVEL` | 否 | `info` | `debug` / `info` / `warn` / `error` |
 | `TIMING_TRACE` | 否 | `off` | `off` / `summary` / `verbose`，每条消息的分段耗时日志 |
 | `TZ` | 否 | `Asia/Shanghai` | 容器时区 |
-| `HTTPS_PROXY` / `HTTP_PROXY` | 否 | — | 访问 Telegram / Twitter 所需代理 |
+| `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | 否 | — | 访问 Telegram / Twitter 所需代理；本地 Bot API 需加入 `NO_PROXY` |
 
 ## 耗时诊断
 
@@ -106,12 +110,62 @@ TIMING summary trace=42:99 poll=0.9s queue=3ms status=306ms refs=1 fx=1.4s fx_tr
 
 ## 限制
 
-- Telegram Bot API 单文件上传上限 **50 MB**。超过的媒体不会发送，Bot 会在失败说明 Reply 中给出原媒体链接。
-- Telegram `sendPhoto` 的照片上限是 **10 MB**。10–50 MB 的照片会自动改用「文件」发送（不压缩、不改变内容）。
+- 云端 Bot API 单文件上传上限 **50 MB**。超过的媒体不会发送，Bot 会在失败说明 Reply 中给出原媒体链接。
+- 启用本地 Bot API 服务器后上限提高到 **2000 MB**，同时需要把 `MAX_UPLOAD_MB` 调大（见下一节）。
+- Telegram `sendPhoto` 的照片上限是 **10 MB**。10 MB 以上的照片会自动改用「文件」发送（不压缩、不改变内容，仍受 `MAX_UPLOAD_MB` 约束）。
 - 照片默认由 Telegram 按 URL 拉取；Bot API 对 URL 照片的限制约为 **5 MB**，超过或拉取失败时会回退为下载后上传。
 - Telegram 上传固定使用 HTTP/1.1，避免丢包线路上 HTTP/2 流控进一步拖慢大文件。
 - FxTwitter 对高频请求可能返回 429；Bot 会重试并在消息之间限速。仍失败时稍后重发链接即可。
 - 转发帖、引用帖会按 FxTwitter 返回的原帖内容发送。
+
+## 本地 Bot API 服务器（突破 50 MB 限制）
+
+需要发送更大媒体时，可选地使用自建的 [telegram-bot-api](https://github.com/tdlib/telegram-bot-api) `--local` 模式。它只解除大小限制，**不会提升服务器到 Telegram 的上行速度**。
+
+### 准备
+
+1. 用 Telegram 账号登录 [my.telegram.org/apps](https://my.telegram.org/apps)，创建应用，获取 `api_id` 和 `api_hash`。
+2. 在 `.env` 中设置：
+
+   ```dotenv
+   TELEGRAM_API_ID=...
+   TELEGRAM_API_HASH=...
+   TELEGRAM_API_BASE=http://telegram-bot-api:8081
+   MAX_UPLOAD_MB=2000
+   UPLOAD_TIMEOUT_MINUTES=120     # 按线路速度调整
+   DOWNLOAD_TIMEOUT_SECONDS=600
+   NO_PROXY=telegram-bot-api,localhost,127.0.0.1
+   ```
+
+3. 切换前在云端调用一次 `logOut`：
+
+   ```bash
+   curl "https://api.telegram.org/bot$BOT_TOKEN/logOut"
+   ```
+
+   云端和本地不能同时消费 update。
+
+4. 启动本地服务：
+
+   ```bash
+   docker compose --profile local up -d
+   docker compose logs -f telegram-bot-api twt-download-bot
+   ```
+
+   日志里应出现 `telegram_api=http://telegram-bot-api:8081`。
+
+### 回滚
+
+先对本地服务调用 `logOut`，再移除 `.env` 中的 `TELEGRAM_API_BASE`（以及 `TELEGRAM_API_ID` / `TELEGRAM_API_HASH`），重新 `docker compose up -d`。
+
+### 注意
+
+- 本地服务只讲 HTTP，URL 路径包含 bot token，**不要映射或暴露 8081 端口**；compose 里仅通过内部网络访问。
+- `./telegram-bot-api` 会保存服务端数据/文件并持续增长，注意磁盘空间；清理前先停止服务。
+- `./state/tmp` 与 `./telegram-bot-api` 可能同时存在数 GB 文件。
+- bot 容器的代理变量不会传给 `telegram-bot-api` 容器；本地服务需要自行访问 Telegram 和 `pbs.twimg.com`。若配了代理，务必给 bot 设置 `NO_PROXY`，否则发往 compose 主机名的请求会被代理。
+- 单 worker 模型下，大文件下载/上传会阻塞其他任务；按线路速度设置超时，例如 100 MB 在 20 KB/s 下需要约 1.5 小时。
+- 社区镜像 `aiogram/telegram-bot-api` 建议固定 tag 或 digest。
 
 ## 新增来源
 

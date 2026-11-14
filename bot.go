@@ -74,11 +74,18 @@ func newUploadTransport() *http.Transport {
 }
 
 func run(ctx context.Context, cfg config, log *slog.Logger) error {
+	if cfg.maxUploadBytes > cloudUploadLimitMB<<20 && !cfg.usesCustomAPI() {
+		log.Warn("MAX_UPLOAD_MB exceeds the cloud Bot API upload limit; uploads over 50 MB will fail",
+			"max_upload_mb", cfg.maxUploadBytes>>20,
+			"telegram_api", cfg.telegramAPIBase,
+		)
+	}
+
 	apiClient := &http.Client{
 		Timeout:   cfg.pollTimeout + 30*time.Second,
 		Transport: &contextTransport{ctx: ctx, base: http.DefaultTransport},
 	}
-	api, err := newBotAPI(ctx, cfg.token, apiClient, log)
+	api, err := newBotAPI(ctx, cfg.token, cfg.telegramAPIBase, apiClient, log)
 	if err != nil {
 		return err
 	}
@@ -86,20 +93,23 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	defer stopWorker()
 
-	// 上传 50MB 文件远超轮询 client 的 90s 超时，单独用一个长超时副本。
+	// 上传大文件远超轮询 client 的 90s 超时，单独用一个长超时副本。
 	uploadSlot := &traceSlot{}
 	mediaAPI := *api
 	mediaAPI.Client = &http.Client{
-		Timeout:   mediaUploadTimeout,
+		Timeout:   cfg.uploadTimeout,
 		Transport: &contextTransport{ctx: workerCtx, base: newUploadTransport(), slot: uploadSlot},
 	}
+
+	fetcher := newMediaFetcher(newHTTPClient(checkMediaRedirect), cfg.tmpDir, cfg.maxUploadBytes)
+	fetcher.timeout = cfg.downloadTimeout
 
 	app := &botApp{
 		cfg:        cfg,
 		api:        api,
 		mediaAPI:   &mediaAPI,
 		log:        log,
-		fetcher:    newMediaFetcher(newHTTPClient(checkMediaRedirect), cfg.tmpDir, cfg.maxUploadBytes),
+		fetcher:    fetcher,
 		sources:    newRegistry(newFxTwitter(cfg.fxtwitterBase, newHTTPClient(nil), cfg.translateLang)),
 		jobs:       make(chan job, jobQueueSize),
 		uploadSlot: uploadSlot,
@@ -112,6 +122,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		"username", api.Self.UserName,
 		"state_dir", cfg.stateDir,
 		"tmp_dir", cfg.tmpDir,
+		"telegram_api", cfg.telegramAPIBase,
 		"allowed_users", len(cfg.allowedUsers),
 		"timing", cfg.timing.String(),
 		"translate_lang", cfg.translateLang,
@@ -132,14 +143,15 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	return err
 }
 
-func newBotAPI(ctx context.Context, token string, client *http.Client, log *slog.Logger) (*tgbotapi.BotAPI, error) {
+func newBotAPI(ctx context.Context, token, apiBase string, client *http.Client, log *slog.Logger) (*tgbotapi.BotAPI, error) {
+	customEndpoint := apiBase != defaultTelegramAPIBase
 	backoff := 5 * time.Second
 	for {
-		api, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, client)
+		api, err := tgbotapi.NewBotAPIWithClient(token, telegramAPIEndpoint(apiBase), client)
 		if err == nil {
 			return api, nil
 		}
-		if isFatalAuthError(err) {
+		if isFatalAuthError(err, customEndpoint) {
 			return nil, fmt.Errorf("telegram rejected the bot token: %w", err)
 		}
 		log.Warn("telegram API unreachable, retrying", "err", redact(err, token), "retry_in", backoff)
@@ -152,10 +164,13 @@ func newBotAPI(ctx context.Context, token string, client *http.Client, log *slog
 	}
 }
 
-func isFatalAuthError(err error) bool {
+func isFatalAuthError(err error, customEndpoint bool) bool {
 	var apiErr *tgbotapi.Error
 	if errors.As(err, &apiErr) {
-		return apiErr.Code == http.StatusUnauthorized || apiErr.Code == http.StatusNotFound
+		if apiErr.Code == http.StatusUnauthorized {
+			return true
+		}
+		return apiErr.Code == http.StatusNotFound && !customEndpoint
 	}
 	return false
 }
@@ -176,7 +191,7 @@ func (a *botApp) runPolling(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if isFatalAuthError(err) {
+			if isFatalAuthError(err, a.cfg.usesCustomAPI()) {
 				return fmt.Errorf("telegram rejected the bot token: %w", err)
 			}
 			a.log.Warn("get updates failed, retrying", "err", redact(err, a.cfg.token), "retry_in", backoff)

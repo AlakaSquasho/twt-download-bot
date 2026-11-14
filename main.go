@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,21 +18,26 @@ import (
 )
 
 type config struct {
-	token          string
-	allowedUsers   map[int64]struct{}
-	stateDir       string
-	tmpDir         string
-	maxUploadBytes int64
-	fxtwitterBase  string
-	translateLang  string
-	pollTimeout    time.Duration
-	timing         timingMode
+	token           string
+	allowedUsers    map[int64]struct{}
+	stateDir        string
+	tmpDir          string
+	maxUploadBytes  int64
+	telegramAPIBase string
+	uploadTimeout   time.Duration
+	downloadTimeout time.Duration
+	fxtwitterBase   string
+	translateLang   string
+	pollTimeout     time.Duration
+	timing          timingMode
 }
 
 const (
-	heartbeatFile = "heartbeat"
-	offsetFile    = "last_update_id"
-	staleTempAge  = 24 * time.Hour
+	heartbeatFile          = "heartbeat"
+	offsetFile             = "last_update_id"
+	staleTempAge           = 24 * time.Hour
+	cloudUploadLimitMB     = 50
+	defaultTelegramAPIBase = "https://api.telegram.org"
 )
 
 var translateLangRe = regexp.MustCompile(`^[A-Za-z]{2,3}(-[A-Za-z]{2,4})?$`)
@@ -107,10 +113,27 @@ func loadConfig() (config, error) {
 	cfg.tmpDir = envOr("TMP_DIR", filepath.Join(cfg.stateDir, "tmp"))
 
 	maxMB, err := strconv.ParseInt(envOr("MAX_UPLOAD_MB", "50"), 10, 64)
-	if err != nil || maxMB < 1 || maxMB > 50 {
-		return cfg, errors.New("MAX_UPLOAD_MB must be an integer between 1 and 50")
+	if err != nil || maxMB < 1 || maxMB > 2000 {
+		return cfg, errors.New("MAX_UPLOAD_MB must be an integer between 1 and 2000")
 	}
 	cfg.maxUploadBytes = maxMB << 20
+
+	cfg.telegramAPIBase = strings.TrimRight(envOr("TELEGRAM_API_BASE", defaultTelegramAPIBase), "/")
+	if err := validateTelegramAPIBase(cfg.telegramAPIBase); err != nil {
+		return cfg, err
+	}
+
+	uploadMinutes, err := strconv.ParseInt(envOr("UPLOAD_TIMEOUT_MINUTES", strconv.Itoa(int(mediaUploadTimeout/time.Minute))), 10, 64)
+	if err != nil || uploadMinutes < 1 || uploadMinutes > 1440 {
+		return cfg, errors.New("UPLOAD_TIMEOUT_MINUTES must be an integer between 1 and 1440")
+	}
+	cfg.uploadTimeout = time.Duration(uploadMinutes) * time.Minute
+
+	downloadSeconds, err := strconv.ParseInt(envOr("DOWNLOAD_TIMEOUT_SECONDS", strconv.Itoa(int(downloadAttemptTimeout/time.Second))), 10, 64)
+	if err != nil || downloadSeconds < 30 || downloadSeconds > 86400 {
+		return cfg, errors.New("DOWNLOAD_TIMEOUT_SECONDS must be an integer between 30 and 86400")
+	}
+	cfg.downloadTimeout = time.Duration(downloadSeconds) * time.Second
 
 	cfg.fxtwitterBase = strings.TrimRight(envOr("FXTWITTER_BASE", "https://api.fxtwitter.com"), "/")
 
@@ -142,6 +165,22 @@ func loadConfig() (config, error) {
 	}
 
 	return cfg, nil
+}
+
+func validateTelegramAPIBase(base string) error {
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("TELEGRAM_API_BASE must be an absolute http(s) URL without query or fragment, got %q", base)
+	}
+	return nil
+}
+
+func (c config) usesCustomAPI() bool {
+	return c.telegramAPIBase != defaultTelegramAPIBase
+}
+
+func telegramAPIEndpoint(base string) string {
+	return strings.TrimRight(base, "/") + "/bot%s/%s"
 }
 
 func healthcheck() int {

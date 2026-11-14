@@ -55,6 +55,7 @@ type mediaFetcher struct {
 	client   *http.Client
 	destDir  string
 	maxBytes int64
+	timeout  time.Duration
 	allow    func(string) bool
 	sleep    func(context.Context, time.Duration) error
 }
@@ -64,6 +65,7 @@ func newMediaFetcher(client *http.Client, destDir string, maxBytes int64) *media
 		client:   client,
 		destDir:  destDir,
 		maxBytes: maxBytes,
+		timeout:  downloadAttemptTimeout,
 		allow:    isTwimgURL,
 		sleep:    sleepCtx,
 	}
@@ -108,7 +110,11 @@ func (f *mediaFetcher) DownloadWithProgress(ctx context.Context, media Media, pr
 }
 
 func (f *mediaFetcher) downloadOnce(ctx context.Context, media Media, progress func(done, total int64)) (string, int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, downloadAttemptTimeout)
+	timeout := f.timeout
+	if timeout <= 0 {
+		timeout = downloadAttemptTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	at := attemptFrom(ctx)
 
