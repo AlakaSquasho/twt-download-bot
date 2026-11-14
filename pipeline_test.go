@@ -25,6 +25,7 @@ type tgRecorder struct {
 	captionModes []string
 	photoURLs    []string
 	mediaJSON    string
+	mediaJSONs   []string
 	replyToIDs   []int
 	texts        []string
 	parseModes   []string
@@ -43,6 +44,7 @@ func (r *tgRecorder) record(method string, files []string, caption, mediaJSON, p
 	}
 	if mediaJSON != "" {
 		r.mediaJSON = mediaJSON
+		r.mediaJSONs = append(r.mediaJSONs, mediaJSON)
 	}
 }
 
@@ -258,6 +260,65 @@ func TestProcessRefSendsMediaGroup(t *testing.T) {
 	}
 	if got := rec.replyToByMethod()["sendMediaGroup"]; len(got) == 0 || got[0] != 1 {
 		t.Errorf("media reply_to = %v, want 1", got)
+	}
+	if entries, _ := os.ReadDir(tmpDir); len(entries) != 0 {
+		t.Errorf("temp dir not cleaned: %v", entries)
+	}
+}
+
+func TestProcessRefSplitsMediaIntoGroups(t *testing.T) {
+	tgSrv, rec := fakeTelegram(t)
+
+	fxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var items []string
+		for i := 1; i <= 15; i++ {
+			items = append(items, fmt.Sprintf(`{"type":"photo","url":"https://pbs.twimg.com/media/%d.jpg"}`, i))
+		}
+		fmt.Fprintf(w, `{"code":200,"tweet":{"id":"20","url":"https://x.com/u/status/20","author":{"screen_name":"u"},"text":"hello world","media":{"all":[%s]}}}`,
+			strings.Join(items, ","))
+	}))
+	defer fxSrv.Close()
+
+	app, tmpDir := newTestApp(t, tgSrv, fxSrv.URL, tgSrv.Client())
+	ref := app.sources.Extract("https://x.com/u/status/20")[0]
+	app.processRef(context.Background(), 42, 1, ref, 0, 1)
+
+	if got := rec.count("sendMediaGroup"); got != 2 {
+		t.Fatalf("sendMediaGroup calls = %d, want 2; methods = %v", got, rec.methods)
+	}
+	if !rec.has("deleteMessage") {
+		t.Errorf("status message was not deleted; methods = %v", rec.methods)
+	}
+	if len(rec.mediaJSONs) != 2 {
+		t.Fatalf("media groups recorded = %d, want 2", len(rec.mediaJSONs))
+	}
+
+	first, second := rec.mediaJSONs[0], rec.mediaJSONs[1]
+	if got := strings.Count(first, `"type":"photo"`); got != 10 {
+		t.Errorf("first group has %d photos, want 10", got)
+	}
+	if got := strings.Count(second, `"type":"photo"`); got != 5 {
+		t.Errorf("second group has %d photos, want 5", got)
+	}
+
+	if strings.Count(first, "(1/2)") != 1 {
+		t.Errorf("first group should carry one (1/2) caption: %q", first)
+	}
+	if !strings.Contains(first, "hello world") || !strings.Contains(first, "u(@u)") {
+		t.Errorf("first group caption is not the full post info: %q", first)
+	}
+	if strings.Count(second, "(2/2)") != 1 {
+		t.Errorf("second group should carry one (2/2) caption: %q", second)
+	}
+	if strings.Contains(second, "hello world") {
+		t.Errorf("second group caption should be the short form: %q", second)
+	}
+	if !strings.Contains(second, "u(@u)") || !strings.Contains(second, "https://x.com/u/status/20") {
+		t.Errorf("second group caption missing author/source: %q", second)
+	}
+
+	if got := rec.replyToByMethod()["sendMediaGroup"]; len(got) != 2 || got[0] != 1 || got[1] != 1 {
+		t.Errorf("media reply_to = %v, want [1 1]", got)
 	}
 	if entries, _ := os.ReadDir(tmpDir); len(entries) != 0 {
 		t.Errorf("temp dir not cleaned: %v", entries)

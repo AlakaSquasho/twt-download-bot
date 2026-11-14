@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 )
 
@@ -24,13 +25,48 @@ func renderPostCaption(post *Post) string {
 	return renderPostHTML(post, captionLimit)
 }
 
+// renderPostCaptionPart 生成一组媒体的 caption。媒体超过一组时作者行下方带 (part/total)；
+// 第一组是完整内容，后续组只保留作者、编号与 Source；单组时不显示编号。
+func renderPostCaptionPart(post *Post, part, total int) string {
+	if post == nil {
+		return ""
+	}
+	if total <= 1 || part < 1 || part > total {
+		return renderPostCaption(post)
+	}
+	header := fmt.Sprintf("(%d/%d)", part, total)
+	if part > 1 {
+		authorLine, _ := renderAuthorLine(post)
+		return authorLine + "\n" + header + "\n\n" + renderSourceLine(post)
+	}
+	return renderPostHTMLHeader(post, captionLimit, header)
+}
+
 // renderPostHTML 生成帖子信息。有译文时以译文为正文、原文放进可折叠引用。
 // visibleLimit 按可见字符（UTF-16 code unit）计算，作者行与 Source 始终保留。
 func renderPostHTML(post *Post, visibleLimit int) string {
+	return renderPostHTMLHeader(post, visibleLimit, "")
+}
+
+// renderPostHTMLHeader 在作者行下方插入 header 行（媒体分页编号），为空时不插入。
+func renderPostHTMLHeader(post *Post, visibleLimit int, header string) string {
 	if post == nil {
 		return ""
 	}
 
+	authorLine, authorVisible := renderAuthorLine(post)
+	sourceLine := renderSourceLine(post)
+
+	body := strings.TrimSpace(post.Text)
+	if tr := post.Translation; tr != nil {
+		if translated := strings.TrimSpace(tr.Text); translated != "" && translated != body {
+			return renderTranslatedPost(post, authorLine, sourceLine, authorVisible, header, translated, body, visibleLimit)
+		}
+	}
+	return renderPlainPost(authorLine, sourceLine, authorVisible, header, body, visibleLimit)
+}
+
+func renderAuthorLine(post *Post) (line, visible string) {
 	handle := strings.TrimSpace(post.AuthorHandle)
 	name := strings.TrimSpace(post.AuthorName)
 	if name == "" {
@@ -41,57 +77,63 @@ func renderPostHTML(post *Post, visibleLimit int) string {
 	}
 
 	authorURL := post.CanonicalURL
-	authorVisible := name
+	visible = name
 	if handle != "" {
 		authorURL = "https://x.com/" + handle
-		authorVisible = name + "(@" + handle + ")"
+		visible = name + "(@" + handle + ")"
 	}
-	authorLine := `<a href="` + escapeHTMLAttr(authorURL) + `">` + escapeHTMLText(authorVisible) + `</a>:`
-	sourceLine := `<a href="` + escapeHTMLAttr(post.CanonicalURL) + `">Source</a>`
+	line = `<a href="` + escapeHTMLAttr(authorURL) + `">` + escapeHTMLText(visible) + `</a>:`
+	return line, visible
+}
 
-	body := strings.TrimSpace(post.Text)
-	if tr := post.Translation; tr != nil {
-		if translated := strings.TrimSpace(tr.Text); translated != "" && translated != body {
-			return renderTranslatedPost(post, authorLine, sourceLine, authorVisible, translated, body, visibleLimit)
-		}
+func renderSourceLine(post *Post) string {
+	return `<a href="` + escapeHTMLAttr(post.CanonicalURL) + `">Source</a>`
+}
+
+// headerLead 返回 header 行的 HTML 前缀及其可见长度（含 header 前的换行）。
+func headerLead(header string) (lead string, visible int) {
+	if header == "" {
+		return "", 0
 	}
-	return renderPlainPost(authorLine, sourceLine, authorVisible, body, visibleLimit)
+	return "\n" + header, utf16Len(header) + 1
 }
 
 // renderPlainPost 是原始格式：作者行、正文、Source，超长时只截断正文。
-func renderPlainPost(authorLine, sourceLine, authorVisible, body string, visibleLimit int) string {
+func renderPlainPost(authorLine, sourceLine, authorVisible, header, body string, visibleLimit int) string {
+	lead, leadVisible := headerLead(header)
 	if body == "" {
-		return authorLine + "\n\n" + sourceLine
+		return authorLine + lead + "\n\n" + sourceLine
 	}
 
-	// 作者行、冒号、两处空行与 Source 的可见长度。
-	fixed := utf16Len(authorVisible) + 1 + 4 + utf16Len("Source")
+	// 作者行、冒号、两处空行、header 行与 Source 的可见长度。
+	fixed := utf16Len(authorVisible) + 1 + 4 + utf16Len("Source") + leadVisible
 	budget := visibleLimit - fixed
 	if budget <= 1 {
-		return authorLine + "\n\n" + sourceLine
+		return authorLine + lead + "\n\n" + sourceLine
 	}
 	if utf16Len(body) > budget {
 		body = truncateUTF16(body, budget-1) + "…"
 	}
-	return authorLine + "\n\n" + escapeHTMLText(body) + "\n\n" + sourceLine
+	return authorLine + lead + "\n\n" + escapeHTMLText(body) + "\n\n" + sourceLine
 }
 
 // renderTranslatedPost 以译文为正文，原文放进可折叠引用；超长时优先截断原文。
-func renderTranslatedPost(post *Post, authorLine, sourceLine, authorVisible, translated, original string, visibleLimit int) string {
+func renderTranslatedPost(post *Post, authorLine, sourceLine, authorVisible, header, translated, original string, visibleLimit int) string {
 	label := translationLabelHTML(post.Translation)
+	lead, leadVisible := headerLead(header)
 
-	// 作者行、冒号、标注行与 Source 的可见长度；每处空行占 2 个字符。
-	base := utf16Len(authorVisible) + 1 + translationLabelVisibleLen(post.Translation) + utf16Len("Source")
+	// 作者行、冒号、标注行、header 行与 Source 的可见长度；每处空行占 2 个字符。
+	base := utf16Len(authorVisible) + 1 + translationLabelVisibleLen(post.Translation) + utf16Len("Source") + leadVisible
 	transBudget := visibleLimit - base - 6 // 三处空行：作者行 / 标注 / 译文 / Source
 	if transBudget <= 1 {
-		return renderPlainPost(authorLine, sourceLine, authorVisible, original, visibleLimit)
+		return renderPlainPost(authorLine, sourceLine, authorVisible, header, original, visibleLimit)
 	}
 
-	translatedOnly := authorLine + "\n\n" + label + "\n\n" +
+	translatedOnly := authorLine + lead + "\n\n" + label + "\n\n" +
 		escapeHTMLText(translated) + "\n\n" + sourceLine
 	if utf16Len(translated) > transBudget {
 		translated = truncateUTF16(translated, transBudget-1) + "…"
-		return authorLine + "\n\n" + label + "\n\n" +
+		return authorLine + lead + "\n\n" + label + "\n\n" +
 			escapeHTMLText(translated) + "\n\n" + sourceLine
 	}
 
@@ -103,7 +145,7 @@ func renderTranslatedPost(post *Post, authorLine, sourceLine, authorVisible, tra
 	if utf16Len(original) > remaining {
 		original = truncateUTF16(original, remaining-1) + "…"
 	}
-	return authorLine + "\n\n" + label + "\n\n" +
+	return authorLine + lead + "\n\n" + label + "\n\n" +
 		escapeHTMLText(translated) + "\n\n" +
 		"<blockquote expandable>" + escapeHTMLText(original) + "</blockquote>\n\n" + sourceLine
 }

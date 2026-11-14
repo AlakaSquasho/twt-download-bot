@@ -130,6 +130,96 @@ func TestRenderPostCaptionEmojiBoundary(t *testing.T) {
 	}
 }
 
+func TestRenderPostCaptionPart(t *testing.T) {
+	post := &Post{
+		CanonicalURL: "https://x.com/u/status/1",
+		AuthorName:   "User",
+		AuthorHandle: "u",
+		Text:         "hello",
+	}
+	authorLine := `<a href="https://x.com/u">User(@u)</a>:`
+	sourceLine := `<a href="https://x.com/u/status/1">Source</a>`
+
+	if got := renderPostCaptionPart(nil, 1, 2); got != "" {
+		t.Errorf("nil post = %q, want empty", got)
+	}
+	if got := renderPostCaptionPart(post, 1, 1); got != renderPostCaption(post) {
+		t.Errorf("single group =\n%q\nwant unchanged caption\n%q", got, renderPostCaption(post))
+	}
+	if got := renderPostCaptionPart(post, 3, 2); got != renderPostCaption(post) {
+		t.Errorf("out-of-range part =\n%q\nwant unchanged caption", got)
+	}
+
+	wantFirst := authorLine + "\n(1/2)\n\nhello\n\n" + sourceLine
+	if got := renderPostCaptionPart(post, 1, 2); got != wantFirst {
+		t.Errorf("first part =\n%q\nwant\n%q", got, wantFirst)
+	}
+
+	wantSecond := authorLine + "\n(2/2)\n\n" + sourceLine
+	if got := renderPostCaptionPart(post, 2, 2); got != wantSecond {
+		t.Errorf("second part =\n%q\nwant\n%q", got, wantSecond)
+	}
+}
+
+func TestRenderPostCaptionPartTruncates(t *testing.T) {
+	post := &Post{
+		CanonicalURL: "https://x.com/u/status/1",
+		AuthorName:   "User",
+		AuthorHandle: "u",
+		Text:         strings.Repeat("ab", 2000),
+	}
+	visible := visibleHTMLText(renderPostCaptionPart(post, 1, 2))
+	if n := utf16Len(visible); n > captionLimit {
+		t.Errorf("visible length = %d, want <= %d", n, captionLimit)
+	}
+	if !strings.HasPrefix(visible, "User(@u):\n(1/2)\n\n") {
+		t.Errorf("part number should follow the author line: %q", visible)
+	}
+	if !strings.HasSuffix(strings.TrimRight(visible, "\n"), "Source") {
+		t.Errorf("Source should be the last block: %q", visible)
+	}
+	if !strings.Contains(visible, "…") {
+		t.Errorf("truncated body should end with ellipsis: %q", visible)
+	}
+}
+
+func TestRenderPostCaptionPartTranslation(t *testing.T) {
+	post := &Post{
+		CanonicalURL: "https://x.com/u/status/1",
+		AuthorName:   "User",
+		AuthorHandle: "u",
+		Text:         "hello",
+		Translation:  &Translation{Text: "你好", SourceLang: "en"},
+	}
+	got := renderPostCaptionPart(post, 1, 2)
+	visible := visibleHTMLText(got)
+	if !strings.HasPrefix(visible, "User(@u):\n(1/2)\n\n🌐 翻译自英语\n\n你好\n\n") {
+		t.Errorf("translated part layout is wrong: %q", visible)
+	}
+	if !strings.Contains(got, "<blockquote expandable>hello</blockquote>") {
+		t.Errorf("original text blockquote missing: %q", got)
+	}
+
+	long := &Post{
+		CanonicalURL: "https://x.com/u/status/1",
+		AuthorName:   "User",
+		AuthorHandle: "u",
+		Text:         "hello",
+		Translation:  &Translation{Text: strings.Repeat("译文", 1000), SourceLang: "en"},
+	}
+	got = renderPostCaptionPart(long, 1, 2)
+	visible = visibleHTMLText(got)
+	if n := utf16Len(visible); n > captionLimit {
+		t.Errorf("visible length = %d, want <= %d", n, captionLimit)
+	}
+	if !strings.Contains(visible, "(1/2)") {
+		t.Errorf("part number missing after truncation: %q", visible)
+	}
+	if strings.Contains(got, "<blockquote") {
+		t.Errorf("oversized translation should drop the original blockquote: %q", got)
+	}
+}
+
 func TestRenderPostHTMLTranslation(t *testing.T) {
 	post := &Post{
 		CanonicalURL: "https://x.com/u/status/1",

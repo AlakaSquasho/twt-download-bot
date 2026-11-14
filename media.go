@@ -78,7 +78,8 @@ func chunkMedia(items []downloadedMedia, size int) [][]downloadedMedia {
 }
 
 // sendPost 下载并发送一条帖子的全部媒体。临时文件在返回前删除。
-func (a *botApp) sendPost(ctx context.Context, chatID int64, replyTo int, post *Post, caption string, st *statusReporter) sendStats {
+// 媒体超过 Telegram 单组上限时分多条消息发送，每组都带对应编号的 caption。
+func (a *botApp) sendPost(ctx context.Context, chatID int64, replyTo int, post *Post, st *statusReporter) sendStats {
 	var stats sendStats
 	var items []downloadedMedia
 
@@ -140,7 +141,6 @@ func (a *botApp) sendPost(ctx context.Context, chatID int64, replyTo int, post *
 		return stats
 	}
 
-	captionSent := false
 	chunks := chunkMedia(items, mediaGroupLimit)
 	for ci, chunk := range chunks {
 		if ctx.Err() != nil {
@@ -160,14 +160,10 @@ func (a *botApp) sendPost(ctx context.Context, chatID int64, replyTo int, post *
 			st.stage(progressStage("⬆️ 正在发送媒体", ci+1, len(chunks)))
 		}
 
-		chunkCaption := ""
-		if !captionSent {
-			chunkCaption = caption
-		}
+		chunkCaption := renderPostCaptionPart(post, ci+1, len(chunks))
 
 		if err := a.sendChunk(ctx, chatID, replyTo, chunk, chunkCaption, st); err == nil {
 			stats.sent += len(chunk)
-			captionSent = true
 			continue
 		} else if len(chunk) == 1 {
 			// 单条媒体已经尝试过 URL 和文件两种方式，不再重复发送。
@@ -177,6 +173,8 @@ func (a *botApp) sendPost(ctx context.Context, chatID int64, replyTo int, post *
 			a.log.Warn("send media group failed, falling back to individual sends", "err", redact(err, a.cfg.token))
 		}
 
+		// 整组退化为逐条发送时，只让本组第一条成功的媒体带上 caption。
+		captionSent := false
 		for _, item := range chunk {
 			if ctx.Err() != nil {
 				stats.failed++
@@ -184,7 +182,7 @@ func (a *botApp) sendPost(ctx context.Context, chatID int64, replyTo int, post *
 			}
 			itemCaption := ""
 			if !captionSent {
-				itemCaption = caption
+				itemCaption = chunkCaption
 			}
 			if err := a.sendSingle(ctx, chatID, replyTo, item, itemCaption, st); err != nil {
 				a.recordSendFailure(&stats, item, err)

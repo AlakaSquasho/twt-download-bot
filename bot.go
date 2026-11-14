@@ -349,7 +349,7 @@ func (a *botApp) processRef(ctx context.Context, chatID int64, replyTo int, ref 
 	if tr != nil {
 		tr.mark("send_start", "media", len(post.Media))
 	}
-	stats := a.sendPost(ctx, chatID, replyTo, post, renderPostCaption(post), st)
+	stats := a.sendPost(ctx, chatID, replyTo, post, st)
 	if tr != nil {
 		tr.mark("send_done", "sent", stats.sent, "failed", stats.failed)
 	}
