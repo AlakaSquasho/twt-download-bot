@@ -26,6 +26,9 @@ var (
 	bareTweetIDRe = regexp.MustCompile(`^\d{1,25}$`)
 )
 
+// FxTwitter 上游会间歇性对正常推文返回 404 NOT_FOUND，标记出来供 Fetch 重试。
+var errFxNotFound = errors.New("fx not found")
+
 // fxTwitter 通过 FxTwitter 公开 API 抓取推文，无需登录。
 type fxTwitter struct {
 	base          string
@@ -85,7 +88,7 @@ func (s *fxTwitter) Fetch(ctx context.Context, ref Ref) (*Post, error) {
 			return post, nil
 		}
 		lastErr = err
-		if errors.Is(err, ErrPostUnavailable) || ctx.Err() != nil {
+		if (errors.Is(err, ErrPostUnavailable) && !errors.Is(err, errFxNotFound)) || ctx.Err() != nil {
 			return nil, err
 		}
 		if attempt < fetchAttempts {
@@ -176,7 +179,7 @@ func (s *fxTwitter) fetchOnceLang(ctx context.Context, ref Ref, lang string) (*P
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 		return nil, fmt.Errorf("fetch tweet %s: http %d", ref.Key, resp.StatusCode)
 	case resp.StatusCode == http.StatusNotFound:
-		return nil, fmt.Errorf("%w: http 404", ErrPostUnavailable)
+		return nil, fmt.Errorf("%w: http 404 (%w)", ErrPostUnavailable, errFxNotFound)
 	case resp.StatusCode >= 400:
 		return nil, fmt.Errorf("%w: http %d", ErrPostUnavailable, resp.StatusCode)
 	case resp.StatusCode != http.StatusOK:
@@ -193,6 +196,8 @@ func (s *fxTwitter) fetchOnceLang(ctx context.Context, ref Ref, lang string) (*P
 		switch {
 		case data.Code == http.StatusTooManyRequests:
 			return nil, fmt.Errorf("fetch tweet %s: rate limited", ref.Key)
+		case data.Code == http.StatusNotFound:
+			return nil, fmt.Errorf("%w: code %d: %s (%w)", ErrPostUnavailable, data.Code, data.Message, errFxNotFound)
 		case data.Code >= 400 && data.Code < 500:
 			return nil, fmt.Errorf("%w: code %d: %s", ErrPostUnavailable, data.Code, data.Message)
 		default:

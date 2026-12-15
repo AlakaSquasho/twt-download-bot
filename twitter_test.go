@@ -255,7 +255,9 @@ func TestFetchClassification(t *testing.T) {
 		wantUnavail bool
 		wantCalls   int32
 	}{
-		{"not found", `{"code":404,"message":"not found"}`, 200, true, 1},
+		{"not found", `{"code":404,"message":"NOT_FOUND"}`, 200, true, 3},
+		{"http not found", `{"code":404,"message":"NOT_FOUND"}`, 404, true, 3},
+		{"private", `{"code":401,"message":"PRIVATE_TWEET"}`, 200, true, 1},
 		{"rate limited", `{"code":429,"message":"rate limited"}`, 200, false, 3},
 		{"bad json", `not json`, 200, false, 3},
 		{"server error", `oops`, 500, false, 3},
@@ -283,5 +285,31 @@ func TestFetchClassification(t *testing.T) {
 				t.Errorf("calls = %d, want %d", got, tt.wantCalls)
 			}
 		})
+	}
+}
+
+func TestFetchRetriesTransientNotFound(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) < 3 {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":404,"message":"NOT_FOUND","tweet":null}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":200,"tweet":{"id":"123","url":"https://x.com/u/status/123","text":"ok","author":{"screen_name":"u"}}}`))
+	}))
+	defer srv.Close()
+
+	src := newFxTwitter(srv.URL, srv.Client(), "")
+	src.sleep = noSleep
+	post, err := src.Fetch(context.Background(), src.ref("123"))
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Errorf("calls = %d, want 3", got)
+	}
+	if post.Text != "ok" {
+		t.Errorf("text = %q, want ok", post.Text)
 	}
 }

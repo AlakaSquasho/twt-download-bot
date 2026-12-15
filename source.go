@@ -8,7 +8,7 @@ import (
 )
 
 var (
-	// ErrPostUnavailable 表示帖子不存在、已删除或不可见，重试没有意义。
+	// ErrPostUnavailable 表示帖子不存在、已删除或不可见。
 	ErrPostUnavailable = errors.New("post unavailable")
 	// ErrTooLarge 表示媒体超过允许上传的大小。
 	ErrTooLarge = errors.New("media exceeds size limit")
